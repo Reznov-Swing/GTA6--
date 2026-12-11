@@ -1,0 +1,16 @@
+diff --git a/asi/src/art.rs b/asi/src/art.rs
+--- a/asi/src/art.rs
++++ b/asi/src/art.rs
+@@ -16,9 +16,9 @@
+ use windows_core::Interface;
+ 
+ /// When a song's cover is read, after the song is seen. The last read decides "no cover".
+-const FETCH_AT: [Duration; 9] = [Duration::ZERO, Duration::from_millis(400), Duration::from_millis(800),
+-    Duration::from_millis(1200), Duration::from_millis(1600), Duration::from_millis(2000), Duration::from_millis(3000),
+-    Duration::from_millis(4500), Duration::from_secs(6)];
++const FETCH_AT: [Duration; 9] = [Duration::ZERO, Duration::from_millis(150), Duration::from_millis(350),
++    Duration::from_millis(600), Duration::from_millis(900), Duration::from_millis(1300), Duration::from_millis(2000),
++    Duration::from_millis(3000), Duration::from_millis(4500)];
+ /// Thumbnails bigger than this are not decoded (Spotify's are about 300x300 JPEGs, tens of KB).
+ const MAX_STREAM: u64 = 16 << 20;
+ const MAX_SIDE: u32 = 8192;

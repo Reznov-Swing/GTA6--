@@ -1,0 +1,15 @@
+diff --git /dev/null b/asi/src/target.rs
+new file mode 100644
+--- /dev/null
++++ b/asi/src/target.rs
++//! Which player app the station takes its audio and song text from.
++//! Changed from Spotify (upstream) to NetEase Cloud Music for this build.
++
++pub const EXE: &str = "cloudmusic.exe";
++pub const NAME: &str = "网易云音乐";
++
++/// True for the media session's app id of the player we control.
++pub fn aumid_matches(id: &str) -> bool {
++    let l = id.to_lowercase();
++    l.contains("cloudmusic") || l.contains("netease") || id.contains("网易")
++}

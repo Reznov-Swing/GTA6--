@@ -1,0 +1,67 @@
+diff --git a/asi/src/setup.rs b/asi/src/setup.rs
+--- a/asi/src/setup.rs
++++ b/asi/src/setup.rs
+@@ -13,7 +13,11 @@
+ pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
+ pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
+ pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
+-pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00; // label buffer inside the clone page (radio_link.py writes it too)
++pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00;
++/// Our own text key for the station name (answered by songs.rs, like the song title).
++pub static NAME_KEY: AtomicUsize = AtomicUsize::new(0);
++pub static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
++pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
+ 
+ pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
+ pub static CLONE: AtomicUsize = AtomicUsize::new(0);
+@@ -94,6 +98,7 @@
+ 
+ /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
+ pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
++    if NAME_KEY.load(Ordering::SeqCst) == 0 { NAME_KEY.store(crate::songs::joaat("vi_radio_station_name") as usize, Ordering::SeqCst); }
+     let tab = rq(r + O_TAB); let n = (rd(r + O_TAB_CNT) & 0xffff) as usize;
+     let mut ours = None; let mut icon = 0usize;
+     for i in 0..n {
+@@ -127,7 +132,8 @@
+         let obj = rq(KNOWN_ENTRY + 8);
+         if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
+             let s = std::slice::from_raw_parts(sp as *const u8, 10);
+-            if s.starts_with(b"The Vault") || s.starts_with(b"Spotify") { return Some(obj); }
++            // the game's own name for the station, in whatever language: English or a localized (UTF-8) one
++            if !s.is_empty() && s[0] != 0 && s[0] != 0xff { return Some(obj); }
+         } }
+     }
+     None
+@@ -154,7 +160,7 @@
+                         let sp = rq(obj + 8);
+                         if sp > 0x10000 && readable(sp) {
+                             let s = std::slice::from_raw_parts(sp as *const u8, 10);
+-                            if s == b"The Vault\0" || s.starts_with(b"Spotify") { return Some(obj); }
++                            if !s.is_empty() && s[0] != 0 && s[0] != 0xff { return Some(obj); }
+                         }
+                     }
+                 }
+@@ -170,14 +176,22 @@
+ pub unsafe fn set_name(text: &str) -> Result<usize, String> {
+     let clone = CLONE.load(Ordering::SeqCst);
+     if clone == 0 { return Err("no clone".into()); }
++    // The Vault's own text object (matched in any language), only if its vtable is game code:
++    // then point its string at our buffer, as upstream did for the English name.
+     let obj = find_text_obj(VAULT_KEY).ok_or("text object for The Vault not found")?;
++    if let Some((ib, isz)) = crate::find_image() {
++        let vt = rq(obj);
++        if vt < ib || vt >= ib + isz { return Err(format!("text object {obj:#x} vtable {vt:#x} is not game code")); }
++    }
+     let buf = clone + NAME_OFF;
+     write_name(buf, text);
+     let old = rq(obj + 8);
+     if old != buf { TEXT_PTR_OLD.store(old, Ordering::SeqCst); }
+     TEXT_OBJ.store(obj, Ordering::SeqCst);
++    NAME_OBJ.store(obj, Ordering::SeqCst);
++    NAME_BUF.store(buf, Ordering::SeqCst);
+     wq(obj + 8, buf);
+-    log(&format!("text obj {obj:#x} string pointer {old:#x} -> clone label buffer {buf:#x} (\"{text}\")"));
++    log(&format!("text obj {obj:#x} string {old:#x} -> our buffer {buf:#x} ({text})"));
+     Ok(buf)
+ }
+ pub unsafe fn write_name(buf: usize, text: &str) {

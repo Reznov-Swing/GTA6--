@@ -1,0 +1,482 @@
+diff --git a/asi/Cargo.toml b/asi/Cargo.toml
+--- a/asi/Cargo.toml
++++ b/asi/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "vi_radio"
+-version = "0.3.1"
++version = "0.3.0"
+ edition = "2021"
+ description = "A Spotify station on GTA VI's radio wheel (Xbox build 1.0.2.1 under larp), played through the game's own audio"
+ license = "MIT"
+@@ -23,7 +23,7 @@
+ # + WASAPI process loopback (beat.rs: Spotify's audio for the dance tempo); the implement macro needs windows-core
+ windows = { version = "0.62", features = ["Media_Control", "Foundation_Collections", "Win32_Foundation", "Win32_Media_Audio",
+   "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_UI_Accessibility",
+-  "Win32_Networking_WinHttp", "Win32_Media_MediaFoundation", "Graphics_Imaging", "Storage_Streams"] }
++  "Win32_Networking_WinHttp", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Media_MediaFoundation", "Graphics_Imaging", "Storage_Streams"] }
+ windows-core = "0.62"
+ # self-update (update.rs): the release JSON and the download's SHA-256
+ serde_json = "1"
+diff --git /dev/null b/asi/src/target.rs
+new file mode 100644
+--- /dev/null
++++ b/asi/src/target.rs
++//! Which player app the station takes its audio and song text from.
++//! Changed from Spotify (upstream) to NetEase Cloud Music for this build.
++
++pub const EXE: &str = "cloudmusic.exe";
++pub const NAME: &str = "网易云音乐";
++
++/// True for the media session's app id of the player we control.
++pub fn aumid_matches(id: &str) -> bool {
++    let l = id.to_lowercase();
++    l.contains("cloudmusic") || l.contains("netease") || id.contains("网易")
++}
+diff --git /dev/null b/asi/src/hotkeys.rs
+new file mode 100644
+--- /dev/null
++++ b/asi/src/hotkeys.rs
++//! Two keys of our own for the player's music, handled at once: [ = previous song, ] = next song.
++//!
++//! A low-level keyboard hook counts every press (no polling, no missed taps) and hands it to a
++//! worker thread of its own, which sends the skip to the player's media session immediately —
++//! not on the next link tick, and without waiting for the async call to finish.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::{channel, Sender};
++use std::sync::Mutex;
++use windows::Media::Control::{
++    GlobalSystemMediaTransportControlsSessionManager as Manager,
++};
++use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
++use windows::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_4, VK_OEM_6};
++use windows::Win32::UI::WindowsAndMessaging::{
++    CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
++    WM_SYSKEYDOWN,
++};
++
++static PREV: AtomicUsize = AtomicUsize::new(0);
++static NEXT: AtomicUsize = AtomicUsize::new(0);
++static TX: Mutex<Option<Sender<bool>>> = Mutex::new(None);
++
++unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
++    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
++        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
++        if kb.vkCode == VK_OEM_4.0 as u32 {
++            PREV.fetch_add(1, Ordering::Relaxed);
++            if let Ok(g) = TX.lock() {
++                if let Some(tx) = g.as_ref() {
++                    let _ = tx.send(false);
++                }
++            }
++        } else if kb.vkCode == VK_OEM_6.0 as u32 {
++            NEXT.fetch_add(1, Ordering::Relaxed);
++            if let Ok(g) = TX.lock() {
++                if let Some(tx) = g.as_ref() {
++                    let _ = tx.send(true);
++                }
++            }
++        }
++    }
++    CallNextHookEx(None, code, wparam, lparam)
++}
++
++/// Install the hook, and the worker that sends the skips.
++pub fn start() {
++    let (tx, rx) = channel::<bool>();
++    if let Ok(mut g) = TX.lock() {
++        *g = Some(tx);
++    }
++    std::thread::Builder::new()
++        .name("vi_radio keys".into())
++        .spawn(|| unsafe {
++            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0);
++            if hook.is_err() {
++                crate::log("hotkeys: keyboard hook not installed; [ and ] will not work");
++                return;
++            }
++            crate::log("hotkeys: [ previous, ] next");
++            let mut msg = MSG::default();
++            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
++        })
++        .ok();
++    std::thread::Builder::new()
++        .name("vi_radio skip".into())
++        .spawn(move || unsafe {
++            let _ = windows::Win32::System::Com::CoInitializeEx(
++                None,
++                windows::Win32::System::Com::COINIT_MULTITHREADED,
++            );
++            let mut mgr: Option<Manager> = None;
++            while let Ok(next) = rx.recv() {
++                if mgr.is_none() {
++                    if let Ok(op) = Manager::RequestAsync() {
++                        if let Ok(m) = op.join() {
++                            mgr = Some(m);
++                        }
++                    }
++                }
++                let Some(m) = mgr.as_ref() else { continue };
++                let Ok(sessions) = m.GetSessions() else { continue };
++                let Ok(n) = sessions.Size() else { continue };
++                let mut done = false;
++                for i in 0..n {
++                    let Ok(s) = sessions.GetAt(i) else { continue };
++                    let ours = s
++                        .SourceAppUserModelId()
++                        .map(|id| crate::target::aumid_matches(&id.to_string()))
++                        .unwrap_or(false);
++                    if !ours {
++                        continue;
++                    }
++                    // fire and forget: the next press is handled while this one completes
++                    if next {
++                        let _ = s.TrySkipNextAsync();
++                        crate::log("hotkeys: next song");
++                    } else {
++                        let _ = s.TrySkipPreviousAsync();
++                        crate::log("hotkeys: previous song");
++                    }
++                    done = true;
++                    break;
++                }
++                if !done {
++                    crate::log("hotkeys: no player session to skip");
++                }
++            }
++            windows::Win32::System::Com::CoUninitialize();
++        })
++        .ok();
++}
++
++/// Nothing is polled any more; kept so older call sites compile.
++pub fn poll() -> (bool, bool) {
++    (
++        PREV.swap(0, Ordering::Relaxed) > 0,
++        NEXT.swap(0, Ordering::Relaxed) > 0,
++    )
++}
+diff --git a/asi/src/setup.rs b/asi/src/setup.rs
+--- a/asi/src/setup.rs
++++ b/asi/src/setup.rs
+@@ -13,7 +13,11 @@
+ pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
+ pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
+ pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
+-pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00; // label buffer inside the clone page (radio_link.py writes it too)
++pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00;
++/// Our own text key for the station name (answered by songs.rs, like the song title).
++pub static NAME_KEY: AtomicUsize = AtomicUsize::new(0);
++pub static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
++pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
+ 
+ pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
+ pub static CLONE: AtomicUsize = AtomicUsize::new(0);
+@@ -94,6 +98,7 @@
+ 
+ /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
+ pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
++    if NAME_KEY.load(Ordering::SeqCst) == 0 { NAME_KEY.store(crate::songs::joaat("vi_radio_station_name") as usize, Ordering::SeqCst); }
+     let tab = rq(r + O_TAB); let n = (rd(r + O_TAB_CNT) & 0xffff) as usize;
+     let mut ours = None; let mut icon = 0usize;
+     for i in 0..n {
+@@ -127,7 +132,8 @@
+         let obj = rq(KNOWN_ENTRY + 8);
+         if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
+             let s = std::slice::from_raw_parts(sp as *const u8, 10);
+-            if s.starts_with(b"The Vault") || s.starts_with(b"Spotify") { return Some(obj); }
++            // the game's own name for the station, in whatever language: English or a localized (UTF-8) one
++            if !s.is_empty() && s[0] != 0 && s[0] != 0xff { return Some(obj); }
+         } }
+     }
+     None
+@@ -154,7 +160,7 @@
+                         let sp = rq(obj + 8);
+                         if sp > 0x10000 && readable(sp) {
+                             let s = std::slice::from_raw_parts(sp as *const u8, 10);
+-                            if s == b"The Vault\0" || s.starts_with(b"Spotify") { return Some(obj); }
++                            if !s.is_empty() && s[0] != 0 && s[0] != 0xff { return Some(obj); }
+                         }
+                     }
+                 }
+@@ -170,14 +176,22 @@
+ pub unsafe fn set_name(text: &str) -> Result<usize, String> {
+     let clone = CLONE.load(Ordering::SeqCst);
+     if clone == 0 { return Err("no clone".into()); }
++    // The Vault's own text object (matched in any language), only if its vtable is game code:
++    // then point its string at our buffer, as upstream did for the English name.
+     let obj = find_text_obj(VAULT_KEY).ok_or("text object for The Vault not found")?;
++    if let Some((ib, isz)) = crate::find_image() {
++        let vt = rq(obj);
++        if vt < ib || vt >= ib + isz { return Err(format!("text object {obj:#x} vtable {vt:#x} is not game code")); }
++    }
+     let buf = clone + NAME_OFF;
+     write_name(buf, text);
+     let old = rq(obj + 8);
+     if old != buf { TEXT_PTR_OLD.store(old, Ordering::SeqCst); }
+     TEXT_OBJ.store(obj, Ordering::SeqCst);
++    NAME_OBJ.store(obj, Ordering::SeqCst);
++    NAME_BUF.store(buf, Ordering::SeqCst);
+     wq(obj + 8, buf);
+-    log(&format!("text obj {obj:#x} string pointer {old:#x} -> clone label buffer {buf:#x} (\"{text}\")"));
++    log(&format!("text obj {obj:#x} string {old:#x} -> our buffer {buf:#x} ({text})"));
+     Ok(buf)
+ }
+ pub unsafe fn write_name(buf: usize, text: &str) {
+diff --git a/asi/src/songs.rs b/asi/src/songs.rs
+--- a/asi/src/songs.rs
++++ b/asi/src/songs.rs
+@@ -84,6 +84,7 @@
+     if ours_tuned() { (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()) } else { k }
+ }
+ unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
++    if key == crate::setup::NAME_KEY.load(Ordering::Relaxed) as u32 { return crate::setup::NAME_OBJ.load(Ordering::Relaxed); }
+     if key.wrapping_sub(TITLE_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return TITLE_OBJ.load(Ordering::Relaxed); }
+     if key.wrapping_sub(ARTIST_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return ARTIST_OBJ.load(Ordering::Relaxed); }
+     let f: unsafe extern "system" fn(usize, u32, usize, usize) -> usize = std::mem::transmute(ORIG_RESOLVE.load(Ordering::Relaxed));
+@@ -117,7 +118,7 @@
+     let (tobj, aobj, tbuf, abuf) = (data, data + 0x10, data + 0x100, data + 0x100 + BUF_MAX);
+     std::ptr::write_unaligned(tobj as *mut usize, rq(model)); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
+     std::ptr::write_unaligned(aobj as *mut usize, rq(model)); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
+-    write_buf(tbuf, "Spotify"); write_buf(abuf, "");
++    write_buf(tbuf, "网易云音乐"); write_buf(abuf, "");
+     TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
+     ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
+     TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
+diff --git a/asi/src/lib.rs b/asi/src/lib.rs
+--- a/asi/src/lib.rs
++++ b/asi/src/lib.rs
+@@ -15,6 +15,8 @@
+ use windows_sys::Win32::System::Threading::{CreateMutexW, CreateThread, GetCurrentProcess};
+ 
+ mod game;
++mod hotkeys;
++mod target;
+ mod hook;
+ mod setup;
+ pub mod probe;
+@@ -51,7 +53,7 @@
+ 
+ /// Sleep `secs` in 100 ms steps; false = unload requested.
+ fn nap(secs: u64) -> bool {
+-    for _ in 0..secs * 10 { if QUIT.load(Ordering::SeqCst) { return false; } std::thread::sleep(std::time::Duration::from_millis(100)); }
++    for _ in 0..secs * 10 { if QUIT.load(Ordering::SeqCst) { return false; } std::thread::sleep(std::time::Duration::from_millis(50)); }
+     !QUIT.load(Ordering::SeqCst)
+ }
+ static IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+@@ -286,7 +288,7 @@
+     // the music guard first: self-contained, survives unloads (see silence.rs); covers the old 0x219a62 call-site hook too
+     if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
+     retry("patch_ui", 30, 2, || setup::patch_ui(r));
+-    if retry("set_name", 6, 10, || setup::set_name("Spotify")).is_some() { game::set_changed(r); }
++    if retry("set_name", 6, 10, || setup::set_name(crate::target::NAME)).is_some() { game::set_changed(r); }
+     // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
+     if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
+     // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)
+@@ -309,6 +311,7 @@
+     let _ = std::fs::write(our_dir().join("vi_radio_state.json"), state);
+     log(&format!("step 2 done: clone {clone:#x}, state file written"));
+     // step 5: the Spotify link (play/pause by station, song text, dance gate), in-process
++    hotkeys::start();
+     if tbuf != 0 { link::start(); }
+     // self-update from GitHub releases (installed copies only, see update.rs)
+     update::start();
+@@ -316,7 +319,7 @@
+     // row, and may stream it again later) until an unload asks us to stop (vi_link_stop -> QUIT)
+     while !QUIT.load(Ordering::SeqCst) {
+         icon::keep(base); // 10 times a second: a new cover goes up within 0.1 s of being read
+-        std::thread::sleep(std::time::Duration::from_millis(100));
++        std::thread::sleep(std::time::Duration::from_millis(50));
+     }
+     RUNNING.store(false, Ordering::SeqCst);
+     0
+diff --git a/asi/src/link.rs b/asi/src/link.rs
+--- a/asi/src/link.rs
++++ b/asi/src/link.rs
+@@ -126,6 +126,28 @@
+ const HOLD: Duration = Duration::from_millis(1500);
+ 
+ impl Link {
++    /// [ / ]: skip the player's song, looking the session up again if needed.
++    fn skip(&mut self, prev: bool, next: bool) {
++        if self.mgr.is_none() {
++            if let Ok(m) = Manager::RequestAsync().and_then(|op| op.join()) { self.mgr = Some(m); }
++        }
++        let Some(mgr) = self.mgr.as_ref() else { log("hotkeys: no media manager"); return; };
++        let Ok(sessions) = mgr.GetSessions() else { return; };
++        let Ok(n) = sessions.Size() else { return; };
++        for i in 0..n {
++            let Ok(s) = sessions.GetAt(i) else { continue };
++            let ours = s.SourceAppUserModelId().map(|id| crate::target::aumid_matches(&id.to_string())).unwrap_or(false);
++            if !ours { continue; }
++            if prev {
++                if let Ok(op) = s.TrySkipPreviousAsync() { let _ = op.join(); log("hotkeys: previous song"); }
++            }
++            if next {
++                if let Ok(op) = s.TrySkipNextAsync() { let _ = op.join(); log("hotkeys: next song"); }
++            }
++            return;
++        }
++        log("hotkeys: no player session to skip");
++    }
+     fn read_due(&self) -> bool { self.read_until.is_some() && Instant::now() >= self.next_read }
+ }
+ 
+@@ -190,7 +212,7 @@
+         let sessions = mgr.GetSessions()?;
+         for i in 0..sessions.Size()? {
+             let s = sessions.GetAt(i)?;
+-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
++            if s.SourceAppUserModelId().map(|id| crate::target::aumid_matches(&id.to_string())).unwrap_or(false) {
+                 s.TryPauseAsync()?.join()?;
+                 self.ours_playing = false;
+                 log("link: Spotify paused (unload)");
+@@ -250,7 +272,7 @@
+         let mut spotify: Option<Session> = None;
+         for i in 0..sessions.Size()? {
+             let s = sessions.GetAt(i)?;
+-            if s.SourceAppUserModelId().map(|id| id.to_string().to_lowercase().contains("spotify")).unwrap_or(false) {
++            if s.SourceAppUserModelId().map(|id| crate::target::aumid_matches(&id.to_string())).unwrap_or(false) {
+                 spotify = Some(s); break;
+             }
+         }
+diff --git a/asi/src/icon.rs b/asi/src/icon.rs
+--- a/asi/src/icon.rs
++++ b/asi/src/icon.rs
+@@ -13,7 +13,7 @@
+ 
+ pub const FN_TLS_INIT: usize = 0x55db994;   // sub_1455DB994(): the calling thread's static TLS block
+ pub const G_TLS_INDEX: usize = 0x6e08b2c;   // u32: the title's static TLS slot
+-pub const FN_D3D_DESC: usize = 0xc4b010;    // tex_desc_to_d3d_desc_thunk(out[64], desc, bind, 1): writes 64 bytes, see SPARE
++pub const FN_D3D_DESC: usize = 0xc4b010;    // tex_desc_to_d3d_desc_thunk(out[56], desc, bind, 1)
+ pub const FN_CREATE: usize = 0x5204e60;     // tex_create_thunk(owner, desc, cpu, mapping, placement, bind, gpu, clear, packed, existing) -> texture
+ pub const G_SLOTS: usize = 0x9c3e108;       // g_tex_mip_slots: pointer to the 16-byte slots
+ pub const VAULT_ICON_KEY: u64 = 0x718dc4e912037335;
+@@ -42,7 +42,7 @@
+ static ART: Mutex<Art> = Mutex::new(Art { want: None, shown: None, covers: Vec::new(), uses: 0, at: None });
+ const MAX_COVERS: usize = 32; // 8 MB of pixels
+ /// Covers go up at most this often.
+-const ART_EVERY: Duration = Duration::from_millis(250);
++const ART_EVERY: Duration = Duration::from_millis(80);
+ 
+ #[inline] unsafe fn wq(a: usize, v: usize) { core::ptr::write_unaligned(a as *mut usize, v) }
+ 
+@@ -56,7 +56,12 @@
+     if DONE.with(|d| d.replace(true)) { return; }
+     let array: usize;
+     std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags));
+-    let block = rq(array + 8 * rd(image + G_TLS_INDEX) as usize);
++    // the TLS slot index is the larp build's; a build with another layout must not read garbage
++    let block = if array != 0 && probe::readable(image + G_TLS_INDEX, 4) {
++        let idx = rd(image + G_TLS_INDEX) as usize;
++        let addr = array.wrapping_add(8usize.wrapping_mul(idx));
++        if probe::readable(addr, 8) { rq(addr) } else { 0 }
++    } else { 0 };
+     if block == 0 || rb(block + 8) == 0 {
+         let init: unsafe extern "system" fn() -> usize = std::mem::transmute(image + FN_TLS_INIT);
+         let b = init(); log(&format!("icon: tls_init -> {b:#x} (block was {block:#x})"));
+@@ -65,7 +70,8 @@
+ 
+ unsafe fn our_row(r: usize) -> Option<usize> {
+     let tab = rq(r + crate::setup::O_TAB); let n = (rd(r + crate::setup::O_TAB_CNT) & 0xffff) as usize;
+-    (0..n).map(|i| tab + i * 0x18).find(|&e| rd(e) == crate::setup::RC_HASH)
++    if tab == 0 || n == 0 || n > 0x2000 { return None; }
++    (0..n).map(|i| tab + i * 0x18).find(|&e| probe::readable(e, 0x18) && rd(e) == crate::setup::RC_HASH)
+ }
+ 
+ /// Slot index for an icon key: the registry's packed value, high 16 bits.
+@@ -91,34 +97,14 @@
+ const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
+ const BIND: u64 = 8; // shader resource, as the mip sites pass it
+ 
+-/// Every buffer handed to title code is this big and zeroed past what it is known to use, so a title function that
+-/// reads or writes further than that stays inside it. tex_desc_to_d3d_desc writes 64 bytes (its last store is a zero
+-/// qword at +0x38), not the 56 this DLL gave it up to v0.3.0: the 8 bytes past the end zeroed whatever the compiler
+-/// put next on the stack. The rustc 1.93 builds put nothing that mattered there; the rustc 1.100 release build put our
+-/// wheel row there, and read address 0x8 a few lines later (the v0.3.0 crash as the game world loads, issue #1).
+-const SPARE: usize = 256;
+-
+-/// The title wrote into the spare part of a buffer (past `used` bytes, all zeros before): logged once per call site.
+-fn spare_used(what: &str, buf: &[u8], used: usize) {
+-    if let Some(i) = buf[used..].iter().position(|&b| b != 0) {
+-        log(&format!("icon: {what} has bytes written past its first {used} (at +{:#x}); kept inside the spare room", used + i));
+-    }
+-}
+-
+ /// A texture of ours over `buf` (PIXELS bytes, filled before: the view's creation is when larp reads them). 0 = failed.
+ unsafe fn create_over(image: usize, buf: usize) -> usize {
+-    let mut desc = [0u8; SPARE];
+-    desc[..DESC.len()].copy_from_slice(&DESC);
+-    let mut placement = [0u8; SPARE];
++    let mut placement = [0u8; 48];
+     placement[0x10..0x18].copy_from_slice(&(buf as u64).to_le_bytes());
+     placement[0x18..0x20].copy_from_slice(&(PIXELS as u64).to_le_bytes());
+-    let mut clear = [0u8; SPARE];
++    let clear = [0u8; 16];
+     let create: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_CREATE);
+-    let t = create(VAULT_ICON_KEY, desc.as_mut_ptr() as u64, 1, 2, placement.as_mut_ptr() as u64, BIND, 0,
+-                   clear.as_mut_ptr() as u64, 0, 0) as usize;
+-    // once: what the title does with them is the same for every texture
+-    static CHECKED: std::sync::Once = std::sync::Once::new();
+-    CHECKED.call_once(|| { spare_used("desc", &desc, DESC.len()); spare_used("placement", &placement, 48); spare_used("clear", &clear, 16); });
++    let t = create(VAULT_ICON_KEY, DESC.as_ptr() as u64, 1, 2, placement.as_ptr() as u64, BIND, 0, clear.as_ptr() as u64, 0, 0) as usize;
+     if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
+     t
+ }
+@@ -224,21 +210,16 @@
+     // the title's thread-local block, as larp makes it before calling title code from its own threads
+     tls_ready(image);
+     // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
+-    let row = match our_row(r) { Some(x) => x, None => { log("icon: our UI row not found"); return 8; } };
++    let row = match our_row(r) { Some(x) if x != 0 => x, _ => { log("icon: our UI row not found"); return 8; } };
++    if !probe::readable(row, 0x18) { log(&format!("icon: our UI row {row:#x} is not readable; not using it")); return 8; }
+     let buf = VirtualAlloc(std::ptr::null(), 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+     if buf == 0 { return 4; }
+     std::ptr::copy_nonoverlapping(data.as_ptr(), buf as *mut u8, PIXELS);
+     // the D3D description the title derives: word 11 is the layout; 0x100 = swizzle 0 = larp's linear rows
+-    let mut d3d = [0u32; SPARE / 4]; // the title writes 64 bytes (16 words); see SPARE
+-    let mut desc = [0u8; SPARE];
+-    desc[..DESC.len()].copy_from_slice(&DESC);
++    let mut d3d = [0u32; 14];
+     let to_d3d: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(image + FN_D3D_DESC);
+-    to_d3d(d3d.as_mut_ptr() as u64, desc.as_mut_ptr() as u64, BIND, 1);
+-    log(&format!("icon: d3d desc {:x?}", &d3d[..16]));
+-    if let Some(i) = d3d[16..].iter().position(|&w| w != 0) {
+-        log(&format!("icon: d3d desc has words written past its first 16 (word {}); kept inside the spare room", 16 + i));
+-    }
+-    spare_used("desc (d3d)", &desc, DESC.len());
++    to_d3d(d3d.as_mut_ptr() as u64, DESC.as_ptr() as u64, BIND, 1);
++    log(&format!("icon: d3d desc {:x?}", d3d));
+     if d3d[11] != 0x100 { log("icon: layout word is not 0x100 (linear); not creating"); return 9; }
+     let t = create_over(image, buf);
+     log(&format!("icon: tex_create_thunk -> {t:#x} (pixels at {buf:#x})"));
+diff --git a/asi/src/art.rs b/asi/src/art.rs
+--- a/asi/src/art.rs
++++ b/asi/src/art.rs
+@@ -16,9 +16,9 @@
+ use windows_core::Interface;
+ 
+ /// When a song's cover is read, after the song is seen. The last read decides "no cover".
+-const FETCH_AT: [Duration; 9] = [Duration::ZERO, Duration::from_millis(400), Duration::from_millis(800),
+-    Duration::from_millis(1200), Duration::from_millis(1600), Duration::from_millis(2000), Duration::from_millis(3000),
+-    Duration::from_millis(4500), Duration::from_secs(6)];
++const FETCH_AT: [Duration; 9] = [Duration::ZERO, Duration::from_millis(150), Duration::from_millis(350),
++    Duration::from_millis(600), Duration::from_millis(900), Duration::from_millis(1300), Duration::from_millis(2000),
++    Duration::from_millis(3000), Duration::from_millis(4500)];
+ /// Thumbnails bigger than this are not decoded (Spotify's are about 300x300 JPEGs, tens of KB).
+ const MAX_STREAM: u64 = 16 << 20;
+ const MAX_SIDE: u32 = 8192;
+diff --git a/asi/src/update.rs b/asi/src/update.rs
+--- a/asi/src/update.rs
++++ b/asi/src/update.rs
+@@ -218,6 +218,9 @@
+ 
+ /// After the station is in: the update thread (confirm a new version, then check for a newer one).
+ pub fn start() {
++    // Local build (NetEase port): never self-update to the upstream Spotify build.
++    return;
++    #[allow(unreachable_code)]
+     if !installed() { return; }
+     let Ok(mut t) = THREAD.lock() else { return };
+     if t.is_some() { return; }

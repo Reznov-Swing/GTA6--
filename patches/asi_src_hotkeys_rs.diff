@@ -1,0 +1,124 @@
+diff --git /dev/null b/asi/src/hotkeys.rs
+new file mode 100644
+--- /dev/null
++++ b/asi/src/hotkeys.rs
++//! Two keys of our own for the player's music, handled at once: [ = previous song, ] = next song.
++//!
++//! A low-level keyboard hook counts every press (no polling, no missed taps) and hands it to a
++//! worker thread of its own, which sends the skip to the player's media session immediately —
++//! not on the next link tick, and without waiting for the async call to finish.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::mpsc::{channel, Sender};
++use std::sync::Mutex;
++use windows::Media::Control::{
++    GlobalSystemMediaTransportControlsSessionManager as Manager,
++};
++use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
++use windows::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_4, VK_OEM_6};
++use windows::Win32::UI::WindowsAndMessaging::{
++    CallNextHookEx, GetMessageW, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
++    WM_SYSKEYDOWN,
++};
++
++static PREV: AtomicUsize = AtomicUsize::new(0);
++static NEXT: AtomicUsize = AtomicUsize::new(0);
++static TX: Mutex<Option<Sender<bool>>> = Mutex::new(None);
++
++unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
++    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
++        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
++        if kb.vkCode == VK_OEM_4.0 as u32 {
++            PREV.fetch_add(1, Ordering::Relaxed);
++            if let Ok(g) = TX.lock() {
++                if let Some(tx) = g.as_ref() {
++                    let _ = tx.send(false);
++                }
++            }
++        } else if kb.vkCode == VK_OEM_6.0 as u32 {
++            NEXT.fetch_add(1, Ordering::Relaxed);
++            if let Ok(g) = TX.lock() {
++                if let Some(tx) = g.as_ref() {
++                    let _ = tx.send(true);
++                }
++            }
++        }
++    }
++    CallNextHookEx(None, code, wparam, lparam)
++}
++
++/// Install the hook, and the worker that sends the skips.
++pub fn start() {
++    let (tx, rx) = channel::<bool>();
++    if let Ok(mut g) = TX.lock() {
++        *g = Some(tx);
++    }
++    std::thread::Builder::new()
++        .name("vi_radio keys".into())
++        .spawn(|| unsafe {
++            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0);
++            if hook.is_err() {
++                crate::log("hotkeys: keyboard hook not installed; [ and ] will not work");
++                return;
++            }
++            crate::log("hotkeys: [ previous, ] next");
++            let mut msg = MSG::default();
++            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
++        })
++        .ok();
++    std::thread::Builder::new()
++        .name("vi_radio skip".into())
++        .spawn(move || unsafe {
++            let _ = windows::Win32::System::Com::CoInitializeEx(
++                None,
++                windows::Win32::System::Com::COINIT_MULTITHREADED,
++            );
++            let mut mgr: Option<Manager> = None;
++            while let Ok(next) = rx.recv() {
++                if mgr.is_none() {
++                    if let Ok(op) = Manager::RequestAsync() {
++                        if let Ok(m) = op.join() {
++                            mgr = Some(m);
++                        }
++                    }
++                }
++                let Some(m) = mgr.as_ref() else { continue };
++                let Ok(sessions) = m.GetSessions() else { continue };
++                let Ok(n) = sessions.Size() else { continue };
++                let mut done = false;
++                for i in 0..n {
++                    let Ok(s) = sessions.GetAt(i) else { continue };
++                    let ours = s
++                        .SourceAppUserModelId()
++                        .map(|id| crate::target::aumid_matches(&id.to_string()))
++                        .unwrap_or(false);
++                    if !ours {
++                        continue;
++                    }
++                    // fire and forget: the next press is handled while this one completes
++                    if next {
++                        let _ = s.TrySkipNextAsync();
++                        crate::log("hotkeys: next song");
++                    } else {
++                        let _ = s.TrySkipPreviousAsync();
++                        crate::log("hotkeys: previous song");
++                    }
++                    done = true;
++                    break;
++                }
++                if !done {
++                    crate::log("hotkeys: no player session to skip");
++                }
++            }
++            windows::Win32::System::Com::CoUninitialize();
++        })
++        .ok();
++}
++
++/// Nothing is polled any more; kept so older call sites compile.
++pub fn poll() -> (bool, bool) {
++    (
++        PREV.swap(0, Ordering::Relaxed) > 0,
++        NEXT.swap(0, Ordering::Relaxed) > 0,
++    )
++}
