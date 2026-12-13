@@ -1,13 +1,14 @@
 diff --git a/asi/src/update.rs b/asi/src/update.rs
 --- a/asi/src/update.rs
 +++ b/asi/src/update.rs
-@@ -218,6 +218,9 @@
+@@ -218,6 +218,10 @@
  
  /// After the station is in: the update thread (confirm a new version, then check for a newer one).
  pub fn start() {
 +    // Local build (NetEase port): never self-update to the upstream Spotify build.
-+    return;
-+    #[allow(unreachable_code)]
++    // (Everything below is the upstream updater; kept for reference, not run.)
++    #[allow(unreachable_code, unused_variables, dead_code)]
++    if true { return; }
      if !installed() { return; }
      let Ok(mut t) = THREAD.lock() else { return };
      if t.is_some() { return; }

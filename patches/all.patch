@@ -43,7 +43,6 @@ new file mode 100644
 +//! worker thread of its own, which sends the skip to the player's media session immediately —
 +//! not on the next link tick, and without waiting for the async call to finish.
 +
-+use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::mpsc::{channel, Sender};
 +use std::sync::Mutex;
 +use windows::Media::Control::{
@@ -56,22 +55,18 @@ new file mode 100644
 +    WM_SYSKEYDOWN,
 +};
 +
-+static PREV: AtomicUsize = AtomicUsize::new(0);
-+static NEXT: AtomicUsize = AtomicUsize::new(0);
 +static TX: Mutex<Option<Sender<bool>>> = Mutex::new(None);
 +
 +unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 +    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
 +        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
 +        if kb.vkCode == VK_OEM_4.0 as u32 {
-+            PREV.fetch_add(1, Ordering::Relaxed);
 +            if let Ok(g) = TX.lock() {
 +                if let Some(tx) = g.as_ref() {
 +                    let _ = tx.send(false);
 +                }
 +            }
 +        } else if kb.vkCode == VK_OEM_6.0 as u32 {
-+            NEXT.fetch_add(1, Ordering::Relaxed);
 +            if let Ok(g) = TX.lock() {
 +                if let Some(tx) = g.as_ref() {
 +                    let _ = tx.send(true);
@@ -149,39 +144,19 @@ new file mode 100644
 +        })
 +        .ok();
 +}
-+
-+/// Nothing is polled any more; kept so older call sites compile.
-+pub fn poll() -> (bool, bool) {
-+    (
-+        PREV.swap(0, Ordering::Relaxed) > 0,
-+        NEXT.swap(0, Ordering::Relaxed) > 0,
-+    )
-+}
 diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 --- a/asi/src/setup.rs
 +++ b/asi/src/setup.rs
-@@ -13,7 +13,11 @@
+@@ -13,7 +13,7 @@
  pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
  pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
  pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
 -pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00; // label buffer inside the clone page (radio_link.py writes it too)
-+pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00;
-+/// Our own text key for the station name (answered by songs.rs, like the song title).
-+pub static NAME_KEY: AtomicUsize = AtomicUsize::new(0);
-+pub static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
-+pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
++pub const NAME_MAX: usize = 0x100; pub const NAME_OFF: usize = 0xe00; // label buffer inside the clone page
  
  pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
  pub static CLONE: AtomicUsize = AtomicUsize::new(0);
-@@ -94,6 +98,7 @@
- 
- /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
- pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
-+    if NAME_KEY.load(Ordering::SeqCst) == 0 { NAME_KEY.store(crate::songs::joaat("vi_radio_station_name") as usize, Ordering::SeqCst); }
-     let tab = rq(r + O_TAB); let n = (rd(r + O_TAB_CNT) & 0xffff) as usize;
-     let mut ours = None; let mut icon = 0usize;
-     for i in 0..n {
-@@ -127,7 +132,8 @@
+@@ -127,7 +127,8 @@
          let obj = rq(KNOWN_ENTRY + 8);
          if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -191,7 +166,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
          } }
      }
      None
-@@ -154,7 +160,7 @@
+@@ -154,7 +155,7 @@
                          let sp = rq(obj + 8);
                          if sp > 0x10000 && readable(sp) {
                              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -200,7 +175,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
                          }
                      }
                  }
-@@ -170,14 +176,22 @@
+@@ -170,14 +171,20 @@
  pub unsafe fn set_name(text: &str) -> Result<usize, String> {
      let clone = CLONE.load(Ordering::SeqCst);
      if clone == 0 { return Err("no clone".into()); }
@@ -216,8 +191,6 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
      let old = rq(obj + 8);
      if old != buf { TEXT_PTR_OLD.store(old, Ordering::SeqCst); }
      TEXT_OBJ.store(obj, Ordering::SeqCst);
-+    NAME_OBJ.store(obj, Ordering::SeqCst);
-+    NAME_BUF.store(buf, Ordering::SeqCst);
      wq(obj + 8, buf);
 -    log(&format!("text obj {obj:#x} string pointer {old:#x} -> clone label buffer {buf:#x} (\"{text}\")"));
 +    log(&format!("text obj {obj:#x} string {old:#x} -> our buffer {buf:#x} ({text})"));
@@ -227,15 +200,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 diff --git a/asi/src/songs.rs b/asi/src/songs.rs
 --- a/asi/src/songs.rs
 +++ b/asi/src/songs.rs
-@@ -84,6 +84,7 @@
-     if ours_tuned() { (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()) } else { k }
- }
- unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
-+    if key == crate::setup::NAME_KEY.load(Ordering::Relaxed) as u32 { return crate::setup::NAME_OBJ.load(Ordering::Relaxed); }
-     if key.wrapping_sub(TITLE_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return TITLE_OBJ.load(Ordering::Relaxed); }
-     if key.wrapping_sub(ARTIST_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return ARTIST_OBJ.load(Ordering::Relaxed); }
-     let f: unsafe extern "system" fn(usize, u32, usize, usize) -> usize = std::mem::transmute(ORIG_RESOLVE.load(Ordering::Relaxed));
-@@ -117,7 +118,7 @@
+@@ -117,7 +117,7 @@
      let (tobj, aobj, tbuf, abuf) = (data, data + 0x10, data + 0x100, data + 0x100 + BUF_MAX);
      std::ptr::write_unaligned(tobj as *mut usize, rq(model)); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
      std::ptr::write_unaligned(aobj as *mut usize, rq(model)); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
@@ -294,36 +259,7 @@ diff --git a/asi/src/lib.rs b/asi/src/lib.rs
 diff --git a/asi/src/link.rs b/asi/src/link.rs
 --- a/asi/src/link.rs
 +++ b/asi/src/link.rs
-@@ -126,6 +126,28 @@
- const HOLD: Duration = Duration::from_millis(1500);
- 
- impl Link {
-+    /// [ / ]: skip the player's song, looking the session up again if needed.
-+    fn skip(&mut self, prev: bool, next: bool) {
-+        if self.mgr.is_none() {
-+            if let Ok(m) = Manager::RequestAsync().and_then(|op| op.join()) { self.mgr = Some(m); }
-+        }
-+        let Some(mgr) = self.mgr.as_ref() else { log("hotkeys: no media manager"); return; };
-+        let Ok(sessions) = mgr.GetSessions() else { return; };
-+        let Ok(n) = sessions.Size() else { return; };
-+        for i in 0..n {
-+            let Ok(s) = sessions.GetAt(i) else { continue };
-+            let ours = s.SourceAppUserModelId().map(|id| crate::target::aumid_matches(&id.to_string())).unwrap_or(false);
-+            if !ours { continue; }
-+            if prev {
-+                if let Ok(op) = s.TrySkipPreviousAsync() { let _ = op.join(); log("hotkeys: previous song"); }
-+            }
-+            if next {
-+                if let Ok(op) = s.TrySkipNextAsync() { let _ = op.join(); log("hotkeys: next song"); }
-+            }
-+            return;
-+        }
-+        log("hotkeys: no player session to skip");
-+    }
-     fn read_due(&self) -> bool { self.read_until.is_some() && Instant::now() >= self.next_read }
- }
- 
-@@ -190,7 +212,7 @@
+@@ -190,7 +190,7 @@
          let sessions = mgr.GetSessions()?;
          for i in 0..sessions.Size()? {
              let s = sessions.GetAt(i)?;
@@ -332,7 +268,7 @@ diff --git a/asi/src/link.rs b/asi/src/link.rs
                  s.TryPauseAsync()?.join()?;
                  self.ours_playing = false;
                  log("link: Spotify paused (unload)");
-@@ -250,7 +272,7 @@
+@@ -250,7 +250,7 @@
          let mut spotify: Option<Session> = None;
          for i in 0..sessions.Size()? {
              let s = sessions.GetAt(i)?;
@@ -386,7 +322,26 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
  }
  
  /// Slot index for an icon key: the registry's packed value, high 16 bits.
-@@ -91,34 +97,14 @@
+@@ -77,12 +83,16 @@
+ 
+ /// The Vault icon's slot entry, once the game has given that icon a slot holding a texture. The game streams the icon
+ /// in when a wheel row with its key is first shown (our row, after install): until then the key's slot index is 0.
+-unsafe fn vault_entry(image: usize) -> Option<usize> {
+-    let idx = slot_index(image, VAULT_ICON_KEY)?;
++unsafe fn slot_entry_for(image: usize, key: u64) -> Option<usize> {
++    let idx = slot_index(image, key)?;
+     let slots = rq(image + G_SLOTS);
+     if idx == 0 || slots == 0 { return None; }
+     let e = slots + 16 * idx;
+     if rq(e) == 0 { None } else { Some(e) }
++}
++
++unsafe fn vault_entry(image: usize) -> Option<usize> {
++    slot_entry_for(image, VAULT_ICON_KEY)
+ }
+ 
+ /// rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the swizzle
+@@ -91,34 +101,14 @@
  const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
  const BIND: u64 = 8; // shader resource, as the mip sites pass it
  
@@ -424,24 +379,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
      t
  }
-@@ -191,6 +177,7 @@
- /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
- pub unsafe fn keep(image: usize) {
-     if TEX.load(Ordering::SeqCst) == 0 { return; }
-+    let r = radio_object(image);
-     tls_ready(image);
-     art(image);
-     let t = TEX.load(Ordering::SeqCst);
-@@ -203,6 +190,8 @@
-                 if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
-                 SLOT_ENTRY.store(ne, Ordering::SeqCst);
-                 wq(ne, t);
-+                // rebuild the wheel UI so an open wheel shows the new icon at once (not on reopen)
-+                if r != 0 { set_changed(r); }
-                 let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
-                 log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
-             }
-@@ -224,21 +213,16 @@
+@@ -224,21 +214,16 @@
      // the title's thread-local block, as larp makes it before calling title code from its own threads
      tls_ready(image);
      // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
@@ -487,13 +425,14 @@ diff --git a/asi/src/art.rs b/asi/src/art.rs
 diff --git a/asi/src/update.rs b/asi/src/update.rs
 --- a/asi/src/update.rs
 +++ b/asi/src/update.rs
-@@ -218,6 +218,9 @@
+@@ -218,6 +218,10 @@
  
  /// After the station is in: the update thread (confirm a new version, then check for a newer one).
  pub fn start() {
 +    // Local build (NetEase port): never self-update to the upstream Spotify build.
-+    return;
-+    #[allow(unreachable_code)]
++    // (Everything below is the upstream updater; kept for reference, not run.)
++    #[allow(unreachable_code, unused_variables, dead_code)]
++    if true { return; }
      if !installed() { return; }
      let Ok(mut t) = THREAD.lock() else { return };
      if t.is_some() { return; }

@@ -1,36 +1,7 @@
 diff --git a/asi/src/link.rs b/asi/src/link.rs
 --- a/asi/src/link.rs
 +++ b/asi/src/link.rs
-@@ -126,6 +126,28 @@
- const HOLD: Duration = Duration::from_millis(1500);
- 
- impl Link {
-+    /// [ / ]: skip the player's song, looking the session up again if needed.
-+    fn skip(&mut self, prev: bool, next: bool) {
-+        if self.mgr.is_none() {
-+            if let Ok(m) = Manager::RequestAsync().and_then(|op| op.join()) { self.mgr = Some(m); }
-+        }
-+        let Some(mgr) = self.mgr.as_ref() else { log("hotkeys: no media manager"); return; };
-+        let Ok(sessions) = mgr.GetSessions() else { return; };
-+        let Ok(n) = sessions.Size() else { return; };
-+        for i in 0..n {
-+            let Ok(s) = sessions.GetAt(i) else { continue };
-+            let ours = s.SourceAppUserModelId().map(|id| crate::target::aumid_matches(&id.to_string())).unwrap_or(false);
-+            if !ours { continue; }
-+            if prev {
-+                if let Ok(op) = s.TrySkipPreviousAsync() { let _ = op.join(); log("hotkeys: previous song"); }
-+            }
-+            if next {
-+                if let Ok(op) = s.TrySkipNextAsync() { let _ = op.join(); log("hotkeys: next song"); }
-+            }
-+            return;
-+        }
-+        log("hotkeys: no player session to skip");
-+    }
-     fn read_due(&self) -> bool { self.read_until.is_some() && Instant::now() >= self.next_read }
- }
- 
-@@ -190,7 +212,7 @@
+@@ -190,7 +190,7 @@
          let sessions = mgr.GetSessions()?;
          for i in 0..sessions.Size()? {
              let s = sessions.GetAt(i)?;
@@ -39,7 +10,7 @@ diff --git a/asi/src/link.rs b/asi/src/link.rs
                  s.TryPauseAsync()?.join()?;
                  self.ours_playing = false;
                  log("link: Spotify paused (unload)");
-@@ -250,7 +272,7 @@
+@@ -250,7 +250,7 @@
          let mut spotify: Option<Session> = None;
          for i in 0..sessions.Size()? {
              let s = sessions.GetAt(i)?;

@@ -8,7 +8,6 @@ new file mode 100644
 +//! worker thread of its own, which sends the skip to the player's media session immediately —
 +//! not on the next link tick, and without waiting for the async call to finish.
 +
-+use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::mpsc::{channel, Sender};
 +use std::sync::Mutex;
 +use windows::Media::Control::{
@@ -21,22 +20,18 @@ new file mode 100644
 +    WM_SYSKEYDOWN,
 +};
 +
-+static PREV: AtomicUsize = AtomicUsize::new(0);
-+static NEXT: AtomicUsize = AtomicUsize::new(0);
 +static TX: Mutex<Option<Sender<bool>>> = Mutex::new(None);
 +
 +unsafe extern "system" fn proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 +    if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
 +        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
 +        if kb.vkCode == VK_OEM_4.0 as u32 {
-+            PREV.fetch_add(1, Ordering::Relaxed);
 +            if let Ok(g) = TX.lock() {
 +                if let Some(tx) = g.as_ref() {
 +                    let _ = tx.send(false);
 +                }
 +            }
 +        } else if kb.vkCode == VK_OEM_6.0 as u32 {
-+            NEXT.fetch_add(1, Ordering::Relaxed);
 +            if let Ok(g) = TX.lock() {
 +                if let Some(tx) = g.as_ref() {
 +                    let _ = tx.send(true);
@@ -113,12 +108,4 @@ new file mode 100644
 +            windows::Win32::System::Com::CoUninitialize();
 +        })
 +        .ok();
-+}
-+
-+/// Nothing is polled any more; kept so older call sites compile.
-+pub fn poll() -> (bool, bool) {
-+    (
-+        PREV.swap(0, Ordering::Relaxed) > 0,
-+        NEXT.swap(0, Ordering::Relaxed) > 0,
-+    )
 +}

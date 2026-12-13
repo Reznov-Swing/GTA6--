@@ -1,15 +1,7 @@
 diff --git a/asi/src/songs.rs b/asi/src/songs.rs
 --- a/asi/src/songs.rs
 +++ b/asi/src/songs.rs
-@@ -84,6 +84,7 @@
-     if ours_tuned() { (ARTIST_KEY.load(Ordering::Relaxed) as u32).wrapping_add(gen()) } else { k }
- }
- unsafe extern "system" fn resolve_hook(ctx: usize, key: u32, flag: usize, out: usize) -> usize {
-+    if key == crate::setup::NAME_KEY.load(Ordering::Relaxed) as u32 { return crate::setup::NAME_OBJ.load(Ordering::Relaxed); }
-     if key.wrapping_sub(TITLE_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return TITLE_OBJ.load(Ordering::Relaxed); }
-     if key.wrapping_sub(ARTIST_KEY.load(Ordering::Relaxed) as u32) < NKEYS { return ARTIST_OBJ.load(Ordering::Relaxed); }
-     let f: unsafe extern "system" fn(usize, u32, usize, usize) -> usize = std::mem::transmute(ORIG_RESOLVE.load(Ordering::Relaxed));
-@@ -117,7 +118,7 @@
+@@ -117,7 +117,7 @@
      let (tobj, aobj, tbuf, abuf) = (data, data + 0x10, data + 0x100, data + 0x100 + BUF_MAX);
      std::ptr::write_unaligned(tobj as *mut usize, rq(model)); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
      std::ptr::write_unaligned(aobj as *mut usize, rq(model)); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
