@@ -23,15 +23,63 @@ new file mode 100644
 --- /dev/null
 +++ b/asi/src/target.rs
 +//! Which player app the station takes its audio and song text from.
-+//! Changed from Spotify (upstream) to NetEase Cloud Music for this build.
++//!
++//! Defaults to NetEase Cloud Music. Another player needs no rebuild: set
++//! `player_exe`, `player_name` and `player_match` in `vi_radio.toml` (see docs/ADD-A-PLAYER.md).
 +
-+pub const EXE: &str = "cloudmusic.exe";
-+pub const NAME: &str = "网易云音乐";
++use std::sync::OnceLock;
++
++pub struct Player {
++    /// Process file name, as Task Manager shows it.
++    pub exe: String,
++    /// The name on the radio wheel and in the logs.
++    pub name: String,
++    /// Lower-case fragments that identify the player's media session (SMTC app id).
++    pub matches: Vec<String>,
++}
++
++fn read_toml(key: &str) -> Option<String> {
++    let p = crate::our_dir().join("vi_radio.toml");
++    let s = std::fs::read_to_string(p).ok()?;
++    for line in s.lines() {
++        let t = line.split('#').next().unwrap_or("").trim();
++        let (k, v) = t.split_once('=')?;
++        if k.trim() == key {
++            let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
++            if !v.is_empty() {
++                return Some(v);
++            }
++        }
++    }
++    None
++}
++
++static CFG: OnceLock<Player> = OnceLock::new();
++
++pub fn cfg() -> &'static Player {
++    CFG.get_or_init(|| {
++        let exe = read_toml("player_exe").unwrap_or_else(|| "cloudmusic.exe".into());
++        let name = read_toml("player_name").unwrap_or_else(|| "网易云音乐".into());
++        let matches = read_toml("player_match")
++            .map(|s| s.split(',').map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect())
++            .unwrap_or_else(|| vec!["cloudmusic".into(), "netease".into(), "网易".into()]);
++        crate::log(&format!("target: player {name} ({exe}), session id matches {matches:?}"));
++        Player { exe, name, matches }
++    })
++}
++
++pub fn exe() -> &'static str {
++    &cfg().exe
++}
++
++pub fn name() -> &'static str {
++    &cfg().name
++}
 +
 +/// True for the media session's app id of the player we control.
 +pub fn aumid_matches(id: &str) -> bool {
 +    let l = id.to_lowercase();
-+    l.contains("cloudmusic") || l.contains("netease") || id.contains("网易")
++    cfg().matches.iter().any(|m| l.contains(m) || id.contains(m))
 +}
 diff --git /dev/null b/asi/src/hotkeys.rs
 new file mode 100644
@@ -205,7 +253,7 @@ diff --git a/asi/src/songs.rs b/asi/src/songs.rs
      std::ptr::write_unaligned(tobj as *mut usize, rq(model)); std::ptr::write_unaligned((tobj + 8) as *mut usize, tbuf);
      std::ptr::write_unaligned(aobj as *mut usize, rq(model)); std::ptr::write_unaligned((aobj + 8) as *mut usize, abuf);
 -    write_buf(tbuf, "Spotify"); write_buf(abuf, "");
-+    write_buf(tbuf, "网易云音乐"); write_buf(abuf, "");
++    write_buf(tbuf, crate::target::name()); write_buf(abuf, "");
      TITLE_KEY.store(joaat("vi_radio_song_title") as usize, Ordering::SeqCst);
      ARTIST_KEY.store(joaat("vi_radio_song_artist") as usize, Ordering::SeqCst);
      TITLE_OBJ.store(tobj, Ordering::SeqCst); ARTIST_OBJ.store(aobj, Ordering::SeqCst); GEN.store(data + GEN_OFF, Ordering::SeqCst);
@@ -235,7 +283,7 @@ diff --git a/asi/src/lib.rs b/asi/src/lib.rs
      if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
      retry("patch_ui", 30, 2, || setup::patch_ui(r));
 -    if retry("set_name", 6, 10, || setup::set_name("Spotify")).is_some() { game::set_changed(r); }
-+    if retry("set_name", 6, 10, || setup::set_name(crate::target::NAME)).is_some() { game::set_changed(r); }
++    if retry("set_name", 6, 10, || setup::set_name(crate::target::name())).is_some() { game::set_changed(r); }
      // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
      if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
      // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)

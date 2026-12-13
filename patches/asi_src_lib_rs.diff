@@ -24,7 +24,7 @@ diff --git a/asi/src/lib.rs b/asi/src/lib.rs
      if let Err(e) = silence::install(base, clone) { log(&format!("silence: {e}")); }
      retry("patch_ui", 30, 2, || setup::patch_ui(r));
 -    if retry("set_name", 6, 10, || setup::set_name("Spotify")).is_some() { game::set_changed(r); }
-+    if retry("set_name", 6, 10, || setup::set_name(crate::target::NAME)).is_some() { game::set_changed(r); }
++    if retry("set_name", 6, 10, || setup::set_name(crate::target::name())).is_some() { game::set_changed(r); }
      // in-car dancing on our station (fake stream for the dance call sites, see dance.rs)
      if let Err(e) = dance::install(base, clone) { log(&format!("dance: {e}")); }
      // item 3: Spotify's audio through the game's wave players (inject.rs; the link lowers Spotify's own output)

@@ -4,3 +4,7 @@ album_art = true
 
 # Keep music playing in NetEase when it was playing before the game started.
 pause_on_start = false
+# 支持其他播放器（QQ音乐/酷狗等），改这三行即可，无需重新编译
+# player_exe   = "QQMusic.exe"
+# player_name  = "QQ音乐"
+# player_match = "qqmusic, tencent"
