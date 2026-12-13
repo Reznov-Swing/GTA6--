@@ -43,26 +43,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
  }
  
  /// Slot index for an icon key: the registry's packed value, high 16 bits.
-@@ -77,12 +83,16 @@
- 
- /// The Vault icon's slot entry, once the game has given that icon a slot holding a texture. The game streams the icon
- /// in when a wheel row with its key is first shown (our row, after install): until then the key's slot index is 0.
--unsafe fn vault_entry(image: usize) -> Option<usize> {
--    let idx = slot_index(image, VAULT_ICON_KEY)?;
-+unsafe fn slot_entry_for(image: usize, key: u64) -> Option<usize> {
-+    let idx = slot_index(image, key)?;
-     let slots = rq(image + G_SLOTS);
-     if idx == 0 || slots == 0 { return None; }
-     let e = slots + 16 * idx;
-     if rq(e) == 0 { None } else { Some(e) }
-+}
-+
-+unsafe fn vault_entry(image: usize) -> Option<usize> {
-+    slot_entry_for(image, VAULT_ICON_KEY)
- }
- 
- /// rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the swizzle
-@@ -91,34 +101,14 @@
+@@ -91,34 +97,14 @@
  const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
  const BIND: u64 = 8; // shader resource, as the mip sites pass it
  
@@ -100,7 +81,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
      t
  }
-@@ -191,6 +181,7 @@
+@@ -191,6 +177,7 @@
  /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
  pub unsafe fn keep(image: usize) {
      if TEX.load(Ordering::SeqCst) == 0 { return; }
@@ -108,7 +89,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      tls_ready(image);
      art(image);
      let t = TEX.load(Ordering::SeqCst);
-@@ -203,6 +194,8 @@
+@@ -203,6 +190,8 @@
                  if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
                  SLOT_ENTRY.store(ne, Ordering::SeqCst);
                  wq(ne, t);
@@ -117,7 +98,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
                  let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
                  log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
              }
-@@ -224,21 +217,16 @@
+@@ -224,21 +213,16 @@
      // the title's thread-local block, as larp makes it before calling title code from its own threads
      tls_ready(image);
      // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)

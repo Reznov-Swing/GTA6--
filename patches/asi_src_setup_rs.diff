@@ -1,7 +1,7 @@
 diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 --- a/asi/src/setup.rs
 +++ b/asi/src/setup.rs
-@@ -13,7 +13,13 @@
+@@ -13,7 +13,11 @@
  pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
  pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
  pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
@@ -10,13 +10,11 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 +/// Our own text key for the station name (answered by songs.rs, like the song title).
 +pub static NAME_KEY: AtomicUsize = AtomicUsize::new(0);
 +pub static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
-+pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0);
-+/// A second off-wheel icon key, alternated with The Vault's so the wheel re-resolves the icon.
-+pub static ALT_ICON_KEY: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
++pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
  
  pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
  pub static CLONE: AtomicUsize = AtomicUsize::new(0);
-@@ -94,6 +100,7 @@
+@@ -94,6 +98,7 @@
  
  /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
  pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
@@ -24,7 +22,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
      let tab = rq(r + O_TAB); let n = (rd(r + O_TAB_CNT) & 0xffff) as usize;
      let mut ours = None; let mut icon = 0usize;
      for i in 0..n {
-@@ -127,7 +134,8 @@
+@@ -127,7 +132,8 @@
          let obj = rq(KNOWN_ENTRY + 8);
          if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -34,7 +32,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
          } }
      }
      None
-@@ -154,7 +162,7 @@
+@@ -154,7 +160,7 @@
                          let sp = rq(obj + 8);
                          if sp > 0x10000 && readable(sp) {
                              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -43,7 +41,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
                          }
                      }
                  }
-@@ -170,14 +178,22 @@
+@@ -170,14 +176,22 @@
  pub unsafe fn set_name(text: &str) -> Result<usize, String> {
      let clone = CLONE.load(Ordering::SeqCst);
      if clone == 0 { return Err("no clone".into()); }
