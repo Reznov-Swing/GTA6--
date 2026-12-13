@@ -46,3 +46,14 @@
 - `src/update.rs`：关闭自更新（避免被上游 Spotify 版覆盖），`start()` 直接返回
 - `Cargo.toml`：`windows` 增加 `Win32_UI_Input_KeyboardAndMouse`、
   `Win32_UI_WindowsAndMessaging` 特性
+
+## 7. 退出游戏时暂停播放器（v0.2.0）
+
+- src/inject.rs：退出守卫（rundll32 独立进程，游戏被强杀也会运行）在游戏进程结束后
+  查找媒体会话并 TryPause，同时仍还原被调低的音量
+- 说明：该暂停是无条件的——游戏退出即暂停当前播放器歌曲
+
+## 8. 回退 v0.3 的无效改动
+
+- src/icon.rs：移除换封面时通知 UI 重建的尝试（实测游戏轮盘只在重开/移动选择时重画图标）
+- 删除不再使用的 link::skip()、hotkeys::poll()、NAME_KEY/NAME_OBJ/NAME_BUF、ALT_ICON_KEY
