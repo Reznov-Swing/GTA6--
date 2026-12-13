@@ -424,7 +424,24 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
      t
  }
-@@ -224,21 +210,16 @@
+@@ -191,6 +177,7 @@
+ /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
+ pub unsafe fn keep(image: usize) {
+     if TEX.load(Ordering::SeqCst) == 0 { return; }
++    let r = radio_object(image);
+     tls_ready(image);
+     art(image);
+     let t = TEX.load(Ordering::SeqCst);
+@@ -203,6 +190,8 @@
+                 if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
+                 SLOT_ENTRY.store(ne, Ordering::SeqCst);
+                 wq(ne, t);
++                // rebuild the wheel UI so an open wheel shows the new icon at once (not on reopen)
++                if r != 0 { set_changed(r); }
+                 let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
+                 log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
+             }
+@@ -224,21 +213,16 @@
      // the title's thread-local block, as larp makes it before calling title code from its own threads
      tls_ready(image);
      // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
