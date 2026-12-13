@@ -160,7 +160,7 @@ new file mode 100644
 diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 --- a/asi/src/setup.rs
 +++ b/asi/src/setup.rs
-@@ -13,7 +13,11 @@
+@@ -13,7 +13,13 @@
  pub const VAULT_KEY: u32 = 0x6c6e7c4a;  // text key of "The Vault" (station off the wheel here): its string pointer becomes ours
  pub const ST_SIZE: usize = 0x670; pub const AS_OFF: usize = 0x700; pub const AS_MAX: usize = 0x400; pub const ST_SLOT: usize = 0x61c;
  pub const O_TAB: usize = 0x8; pub const O_TAB_CNT: usize = 0x10;
@@ -169,11 +169,13 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
 +/// Our own text key for the station name (answered by songs.rs, like the song title).
 +pub static NAME_KEY: AtomicUsize = AtomicUsize::new(0);
 +pub static NAME_OBJ: AtomicUsize = AtomicUsize::new(0);
-+pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
++pub static NAME_BUF: AtomicUsize = AtomicUsize::new(0);
++/// A second off-wheel icon key, alternated with The Vault's so the wheel re-resolves the icon.
++pub static ALT_ICON_KEY: AtomicUsize = AtomicUsize::new(0); // label buffer inside the clone page (radio_link.py writes it too)
  
  pub const KNOWN_ENTRY: usize = 0x1a404dc7f0; // key table entry seen on every launch so far; verified before use
  pub static CLONE: AtomicUsize = AtomicUsize::new(0);
-@@ -94,6 +98,7 @@
+@@ -94,6 +100,7 @@
  
  /// UI table row: NAME_DONOR's row -> our hash, text key VAULT_KEY, icon = the template's. Idempotent.
  pub unsafe fn patch_ui(r: usize) -> Result<(), String> {
@@ -181,7 +183,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
      let tab = rq(r + O_TAB); let n = (rd(r + O_TAB_CNT) & 0xffff) as usize;
      let mut ours = None; let mut icon = 0usize;
      for i in 0..n {
-@@ -127,7 +132,8 @@
+@@ -127,7 +134,8 @@
          let obj = rq(KNOWN_ENTRY + 8);
          if obj > 0x10000 && readable_q(obj) { let sp = rq(obj + 8); if sp > 0x10000 && readable_q(sp) {
              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -191,7 +193,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
          } }
      }
      None
-@@ -154,7 +160,7 @@
+@@ -154,7 +162,7 @@
                          let sp = rq(obj + 8);
                          if sp > 0x10000 && readable(sp) {
                              let s = std::slice::from_raw_parts(sp as *const u8, 10);
@@ -200,7 +202,7 @@ diff --git a/asi/src/setup.rs b/asi/src/setup.rs
                          }
                      }
                  }
-@@ -170,14 +176,22 @@
+@@ -170,14 +178,22 @@
  pub unsafe fn set_name(text: &str) -> Result<usize, String> {
      let clone = CLONE.load(Ordering::SeqCst);
      if clone == 0 { return Err("no clone".into()); }
@@ -386,7 +388,26 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
  }
  
  /// Slot index for an icon key: the registry's packed value, high 16 bits.
-@@ -91,34 +97,14 @@
+@@ -77,12 +83,16 @@
+ 
+ /// The Vault icon's slot entry, once the game has given that icon a slot holding a texture. The game streams the icon
+ /// in when a wheel row with its key is first shown (our row, after install): until then the key's slot index is 0.
+-unsafe fn vault_entry(image: usize) -> Option<usize> {
+-    let idx = slot_index(image, VAULT_ICON_KEY)?;
++unsafe fn slot_entry_for(image: usize, key: u64) -> Option<usize> {
++    let idx = slot_index(image, key)?;
+     let slots = rq(image + G_SLOTS);
+     if idx == 0 || slots == 0 { return None; }
+     let e = slots + 16 * idx;
+     if rq(e) == 0 { None } else { Some(e) }
++}
++
++unsafe fn vault_entry(image: usize) -> Option<usize> {
++    slot_entry_for(image, VAULT_ICON_KEY)
+ }
+ 
+ /// rage_tex_desc: The Vault icon's class description with the format changed to R8G8B8A8_UNORM (0x1c) and the swizzle
+@@ -91,34 +101,14 @@
  const DESC: [u8; 16] = [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1c, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00];
  const BIND: u64 = 8; // shader resource, as the mip sites pass it
  
@@ -424,7 +445,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      if t != 0 { if let Ok(mut o) = OURS.lock() { o.push(t); } }
      t
  }
-@@ -191,6 +177,7 @@
+@@ -191,6 +181,7 @@
  /// streamed the icon in, again if the game reloads it or gives it another slot; forget the slot if it is released.
  pub unsafe fn keep(image: usize) {
      if TEX.load(Ordering::SeqCst) == 0 { return; }
@@ -432,7 +453,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
      tls_ready(image);
      art(image);
      let t = TEX.load(Ordering::SeqCst);
-@@ -203,6 +190,8 @@
+@@ -203,6 +194,8 @@
                  if cur != t && !ours(cur) { OLD_TEX.store(cur, Ordering::SeqCst); }
                  SLOT_ENTRY.store(ne, Ordering::SeqCst);
                  wq(ne, t);
@@ -441,7 +462,7 @@ diff --git a/asi/src/icon.rs b/asi/src/icon.rs
                  let why = if e == 0 { "" } else if ne != e { " (slot moved)" } else if ours(cur) { "" } else { " (game reloaded it)" };
                  log(&format!("icon: slot entry {ne:#x}: texture {cur:#x} -> ours {t:#x}{why}"));
              }
-@@ -224,21 +213,16 @@
+@@ -224,21 +217,16 @@
      // the title's thread-local block, as larp makes it before calling title code from its own threads
      tls_ready(image);
      // our row must exist before anything is made, so a failed try leaves nothing behind (lib.rs retries 8)
