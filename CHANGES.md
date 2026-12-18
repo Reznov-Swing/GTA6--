@@ -57,3 +57,8 @@
 
 - src/icon.rs：移除换封面时通知 UI 重建的尝试（实测游戏轮盘只在重开/移动选择时重画图标）
 - 删除不再使用的 link::skip()、hotkeys::poll()、NAME_KEY/NAME_OBJ/NAME_BUF、ALT_ICON_KEY
+
+## 9. 修复节拍分析的 NaN panic（v0.3.1）
+
+- src/beat.rs：两处 partial_cmp(...).unwrap() 改为 	otal_cmp；
+  遇到 NaN 时不再 panic（之前会以 0xc0000409 结束整个游戏进程）
